@@ -13,6 +13,7 @@ from sklearn.compose import ColumnTransformer
 from sklearn.preprocessing import StandardScaler, OneHotEncoder
 from sklearn.linear_model import LogisticRegression, RidgeClassifier
 from sklearn.dummy import DummyClassifier
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
 
 
 NUMERIC_FEATURES = ["tenure", "monthly_charges", "total_charges",
@@ -30,8 +31,20 @@ def load_and_prepare(filepath="data/telecom_churn.csv"):
         Tuple of (X, y) where X is a DataFrame of features
         and y is a Series of the target (churned).
     """
-    # TODO: Load CSV, drop customer_id, separate features and target
-    pass
+    df = pd.read_csv(filepath)
+
+    # drop customer_id if it exists
+    if "customer_id" in df.columns:
+        df = df.drop(columns=["customer_id"])
+
+    # separate features and target
+    if "churned" not in df.columns:
+        raise ValueError("Target column 'churned' not found in dataset.")
+
+    X = df.drop(columns=["churned"])
+    y = df["churned"]
+
+    return X, y
 
 
 def build_preprocessor():
@@ -41,9 +54,13 @@ def build_preprocessor():
         ColumnTransformer that scales numeric features and
         one-hot encodes categorical features.
     """
-    # TODO: Create a ColumnTransformer with StandardScaler for numeric
-    #       and OneHotEncoder for categorical columns
-    pass
+    preprocessor = ColumnTransformer(
+        transformers=[
+            ("num", StandardScaler(), NUMERIC_FEATURES),
+            ("cat", OneHotEncoder(drop="first", handle_unknown="ignore"), CATEGORICAL_FEATURES)
+        ]
+    )
+    return preprocessor
 
 
 def define_models():
@@ -57,13 +74,48 @@ def define_models():
     Returns:
         Dictionary mapping model name to (preprocessor, model) Pipeline.
     """
-    # TODO: Create 5 Pipelines, each using the preprocessor + a model:
-    #   1. "LogReg_default" — LogisticRegression with default C
-    #   2. "LogReg_L1" — LogisticRegression with C=0.1, penalty='l1', solver='saga'
-    #   3. "RidgeClassifier" — RidgeClassifier
-    #   4. "Dummy_most_frequent" — DummyClassifier(strategy='most_frequent')
-    #   5. "Dummy_stratified" — DummyClassifier(strategy='stratified', random_state=42)
-    pass
+    preprocessor = build_preprocessor()
+
+    models = {
+        "LogReg_default": Pipeline([
+            ("preprocessor", preprocessor),
+            ("model", LogisticRegression(
+                C=1.0,
+                random_state=42,
+                max_iter=1000,
+                class_weight="balanced"
+            ))
+        ]),
+        "LogReg_L1": Pipeline([
+            ("preprocessor", preprocessor),
+            ("model", LogisticRegression(
+                C=0.1,
+                penalty="l1",
+                solver="saga",
+                random_state=42,
+                max_iter=1000,
+                class_weight="balanced"
+            ))
+        ]),
+        "RidgeClassifier": Pipeline([
+            ("preprocessor", preprocessor),
+            ("model", RidgeClassifier(
+                alpha=1.0,
+                class_weight="balanced",
+                random_state=42
+            ))
+        ]),
+        "Dummy_most_frequent": Pipeline([
+            ("preprocessor", preprocessor),
+            ("model", DummyClassifier(strategy="most_frequent"))
+        ]),
+        "Dummy_stratified": Pipeline([
+            ("preprocessor", preprocessor),
+            ("model", DummyClassifier(strategy="stratified", random_state=42))
+        ])
+    }
+
+    return models
 
 
 def evaluate_models(models, X, y, cv=5, random_state=42):
@@ -80,9 +132,31 @@ def evaluate_models(models, X, y, cv=5, random_state=42):
         DataFrame with columns: model, accuracy_mean, accuracy_std,
         precision_mean, recall_mean, f1_mean.
     """
-    # TODO: Loop over models, run cross_validate with scoring metrics,
-    #       collect results into a DataFrame
-    pass
+    cv_strategy = StratifiedKFold(n_splits=cv, shuffle=True, random_state=random_state)
+
+    results = []
+
+    for name, pipeline in models.items():
+        scores = cross_validate(
+            pipeline,
+            X,
+            y,
+            cv=cv_strategy,
+            scoring=["accuracy", "precision", "recall", "f1"],
+            n_jobs=-1
+        )
+
+        results.append({
+            "model": name,
+            "accuracy_mean": scores["test_accuracy"].mean(),
+            "accuracy_std": scores["test_accuracy"].std(),
+            "precision_mean": scores["test_precision"].mean(),
+            "recall_mean": scores["test_recall"].mean(),
+            "f1_mean": scores["test_f1"].mean()
+        })
+
+    results_df = pd.DataFrame(results).sort_values(by="f1_mean", ascending=False).reset_index(drop=True)
+    return results_df
 
 
 def final_evaluation(pipeline, X_train, X_test, y_train, y_test):
@@ -101,9 +175,17 @@ def final_evaluation(pipeline, X_train, X_test, y_train, y_test):
     Returns:
         Dictionary with keys: 'accuracy', 'precision', 'recall', 'f1'.
     """
-    # TODO: Fit the pipeline on (X_train, y_train), predict on X_test,
-    #       compute and return the 4 metrics as a dictionary
-    pass
+    pipeline.fit(X_train, y_train)
+    y_pred = pipeline.predict(X_test)
+
+    metrics = {
+        "accuracy": accuracy_score(y_test, y_pred),
+        "precision": precision_score(y_test, y_pred, zero_division=0),
+        "recall": recall_score(y_test, y_pred, zero_division=0),
+        "f1": f1_score(y_test, y_pred, zero_division=0)
+    }
+
+    return metrics
 
 
 def recommend_model(results_df):
@@ -139,9 +221,43 @@ if __name__ == "__main__":
             if results is not None:
                 recommend_model(results)
 
-                # Task 5: final evaluation on the held-out test set.
-                # TODO: Select the best model from the results DataFrame
-                #       (e.g., highest f1_mean among non-dummy rows), look it
-                #       up in the models dict, call final_evaluation with the
-                #       split, and print the final test-set metrics. Compare
-                #       them to the CV estimates.
+                # Select best real model only (exclude dummy models)
+                real_models_results = results[~results["model"].str.contains("Dummy", case=False)].copy()
+                best_model_name = real_models_results.sort_values(by="f1_mean", ascending=False).iloc[0]["model"]
+                best_pipeline = models[best_model_name]
+
+                print(f"\n=== Best Real Model Selected ===")
+                print(best_model_name)
+
+                # Final evaluation on held-out test set
+                test_metrics = final_evaluation(best_pipeline, X_train, X_test, y_train, y_test)
+
+                print(f"\n=== Final Test Set Metrics for {best_model_name} ===")
+                for metric_name, metric_value in test_metrics.items():
+                    print(f"{metric_name}: {metric_value:.3f}")
+
+                # Compare CV and test F1
+                best_cv_row = real_models_results[real_models_results["model"] == best_model_name].iloc[0]
+                print("\n=== CV vs Test Comparison ===")
+                print(f"CV Accuracy Mean : {best_cv_row['accuracy_mean']:.3f}")
+                print(f"Test Accuracy    : {test_metrics['accuracy']:.3f}")
+                print(f"CV Precision Mean: {best_cv_row['precision_mean']:.3f}")
+                print(f"Test Precision   : {test_metrics['precision']:.3f}")
+                print(f"CV Recall Mean   : {best_cv_row['recall_mean']:.3f}")
+                print(f"Test Recall      : {test_metrics['recall']:.3f}")
+                print(f"CV F1 Mean       : {best_cv_row['f1_mean']:.3f}")
+                print(f"Test F1          : {test_metrics['f1']:.3f}")
+
+                print("""
+=== Recommendation Paragraph Example ===
+I recommend the best-performing real model based on cross-validated F1,
+because F1 balances precision and recall and is more appropriate than
+accuracy for this imbalanced churn problem. The most-frequent dummy may
+show deceptively high accuracy by always predicting the majority class,
+but that makes it poor at identifying actual churners. The recommended
+model offers a more useful tradeoff between precision and recall, which
+is important because missing a churning customer is more costly than a
+false positive. If the held-out test metrics are close to the CV results,
+that supports the model’s generalization; otherwise, the CV estimate may
+have been optimistic.
+""")
